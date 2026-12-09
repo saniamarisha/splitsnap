@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#F7F5F0" />
+  <title>SplitSnap — Group Bill Splitter</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/app.css" />
+  <script>
+    window.__INITIAL_ROOM_CODE__ = {{ initial_room_code | tojson }};
+    window.__IS_VERCEL__ = {{ is_vercel | default(false) | tojson }};
+    window.__VISION_AI__ = {{ vision_ai | default(false) | tojson }};
+    window.__SERVER_OCR__ = {{ server_ocr | default(false) | tojson }};
+  </script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top App Bar -->
+    <header class="topbar">
+      <button type="button" id="brandBtn" class="brand" aria-label="SplitSnap Home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 3h16v18l-2.5-1.5L15 21l-3-1.5L9 21l-2.5-1.5L4 21V3z"/>
+            <path d="M8 8h8"/>
+            <path d="M8 12h8"/>
+            <path d="M8 16h5"/>
+          </svg>
+        </span>
+        <span class="brand-name">SplitSnap</span>
+      </button>
+      <div id="topbarRight" class="topbar-right"></div>
+    </header>
+
+    <!-- Main Dynamic View Container -->
+    <main id="viewRoot" class="main-content" aria-live="polite"></main>
+
+    <!-- Sticky Bottom Bar (shown inside live room) -->
+    <div id="stickyBar" class="sticky-bar hidden"></div>
+  </div>
+
+  <!-- Modal / Bottom Sheet Overlay -->
+  <div id="sheetOverlay" class="sheet-overlay hidden" role="dialog" aria-modal="true">
+    <div class="sheet-card" id="sheetCard"></div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast hidden" role="status"></div>
+
+  <!-- Tesseract.js for zero-config in-browser receipt OCR -->
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
+  <script src="/static/js/qr.js"></script>
+  <script src="/static/js/ocr.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>
