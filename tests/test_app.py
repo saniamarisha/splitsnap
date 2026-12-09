@@ -11,10 +11,10 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import app as flask_app
-from receipt_parser import ParsedReceipt, ReceiptItem, parse_receipt_text
+from receipt_parser import ParsedReceipt, ReceiptItem, parse_receipt_text, parse_receipt_with_gemini_schema
 from split_engine import compute_room_summary, expand_multi_qty_items
 from storage import RoomStore, UpstashRoomStore, create_room_store
 
@@ -462,6 +462,82 @@ class GeminiReceiptEndpointTests(unittest.TestCase):
             self.assertEqual(len(payload["items"]), 2)
             self.assertEqual(payload["items"][0]["clean_name"], "Lahori Murgh Tandoori")
             self.assertEqual(payload["grand_total"], 552.0)
+
+    def test_gemini_schema_uses_high_resolution_and_thinking_for_hydrogen(self) -> None:
+        from google.genai import types
+
+        mocked = ParsedReceipt(
+            items=[
+                ReceiptItem(
+                    raw_name="PNR TKA",
+                    clean_name="Paneer Tikka",
+                    quantity=1,
+                    unit_price=320.0,
+                    total_price=320.0,
+                )
+            ],
+            subtotal=320.0,
+            discount=0.0,
+            cgst=8.0,
+            sgst=8.0,
+            service_charge=0.0,
+            grand_total=336.0,
+        )
+        fake_response = MagicMock()
+        fake_response.parsed = mocked
+        fake_client = MagicMock()
+        fake_client.models.generate_content.return_value = fake_response
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch(
+            "google.genai.Client", return_value=fake_client
+        ):
+            result = parse_receipt_with_gemini_schema(b"fake-jpg", mime_type="image/jpeg")
+
+        self.assertEqual(result.items[0].clean_name, "Paneer Tikka")
+        call_kwargs = fake_client.models.generate_content.call_args.kwargs
+        self.assertEqual(call_kwargs["model"], "gemini-4-hydrogen")
+        cfg = call_kwargs["config"]
+        self.assertEqual(cfg.media_resolution, types.MediaResolution.MEDIA_RESOLUTION_HIGH)
+        self.assertEqual(cfg.thinking_config.thinking_level, types.ThinkingLevel.HIGH)
+        self.assertTrue(cfg.system_instruction)
+
+    def test_gemini_schema_falls_back_to_flash_when_hydrogen_fails(self) -> None:
+        mocked = ParsedReceipt(
+            items=[
+                ReceiptItem(
+                    raw_name="MSLA DOSA",
+                    clean_name="Masala Dosa",
+                    quantity=1,
+                    unit_price=120.0,
+                    total_price=120.0,
+                )
+            ],
+            subtotal=120.0,
+            discount=0.0,
+            cgst=3.0,
+            sgst=3.0,
+            service_charge=0.0,
+            grand_total=126.0,
+        )
+        fake_response = MagicMock()
+        fake_response.parsed = mocked
+        fake_client = MagicMock()
+        fake_client.models.generate_content.side_effect = [
+            RuntimeError("503 UNAVAILABLE"),
+            fake_response,
+        ]
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}, clear=False), patch(
+            "google.genai.Client", return_value=fake_client
+        ):
+            result = parse_receipt_with_gemini_schema(b"fake-jpg", mime_type="image/jpeg")
+
+        self.assertEqual(result.items[0].clean_name, "Masala Dosa")
+        calls = fake_client.models.generate_content.call_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["model"], "gemini-4-hydrogen")
+        self.assertEqual(calls[1].kwargs["model"], "gemini-2.5-flash")
+        self.assertIsNone(calls[1].kwargs["config"].thinking_config)
 
 
 if __name__ == "__main__":

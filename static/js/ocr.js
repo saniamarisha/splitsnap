@@ -342,11 +342,11 @@
 
   async function extractReceipt(dataUrl, onProgress) {
     var report = onProgress || function () {};
-    report("Reading bill with Gemini…");
+    var fallbackReason = "";
 
     // Step 1: Call Gemini 4 Hydrogen primary endpoint first
     try {
-      var compressedUrl = await resizeForUpload(dataUrl, 2000, 0.9);
+      var compressedUrl = await resizeForUpload(dataUrl, 2400, 0.94);
       var resp = await fetch("/api/parse-receipt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -361,13 +361,46 @@
             parsed: normalizeGeminiReceipt(data)
           };
         }
+        fallbackReason = "No items detected by AI parser.";
+      } else {
+        try {
+          var errData = await resp.json();
+          fallbackReason = (errData && errData.error) || ("HTTP " + resp.status);
+        } catch (_) {
+          fallbackReason = "HTTP " + resp.status;
+        }
       }
-    } catch (_) {
-      // Fall back to Tesseract.js if /api/parse-receipt fails or is unreachable
+    } catch (err) {
+      fallbackReason = (err && err.message) || "Network error";
     }
 
-    // Step 2: Fallback to client-side Tesseract.js OCR
-    return runTesseractFallback(dataUrl, report);
+    // Step 2: Try server-side local OCR (RapidOCR / Windows OCR) before Tesseract.js
+    try {
+      var srvResp = await fetch("/api/ocr/parse-image", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ image: compressedUrl || dataUrl, skip_vision: true })
+      });
+      if (srvResp.ok) {
+        var srvData = await srvResp.json();
+        if (srvData && srvData.mode === "server_ocr" && srvData.parsed && Array.isArray(srvData.parsed.items) && srvData.parsed.items.length > 0) {
+          return {
+            source: "server_ocr",
+            engine: srvData.engine || "rapidocr",
+            rawText: srvData.rawText || "",
+            parsed: srvData.parsed,
+            fallbackReason: fallbackReason
+          };
+        }
+      }
+    } catch (_) {
+      // Fall through to client-side Tesseract.js
+    }
+
+    // Step 3: Fallback to client-side Tesseract.js OCR
+    var tesseractRes = await runTesseractFallback(dataUrl, report);
+    tesseractRes.fallbackReason = fallbackReason;
+    return tesseractRes;
   }
 
   global.SplitSnapOCR = {

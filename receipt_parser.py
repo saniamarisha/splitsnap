@@ -8,28 +8,37 @@ import os
 import re
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import requests
 
 from split_engine import expand_multi_qty_items, to_decimal
 
 
 class ReceiptItem(BaseModel):
-    raw_name: str
-    clean_name: str
-    quantity: int
-    unit_price: float
-    total_price: float
+    raw_name: str = Field(
+        description="Exact verbatim item text as printed on the receipt before expansion or correction."
+    )
+    clean_name: str = Field(
+        description=(
+            "Properly spelled, human-readable dish or beverage name in Title Case. "
+            "Expand POS abbreviations (e.g. PNR->Paneer, MSLA->Masala, CHKN->Chicken, BRYN->Biryani, "
+            "BTR->Butter, TND->Tandoori) and fix thermal-print typos/dropped vowels using menu context, "
+            "with no serial numbers, quantities, or prices."
+        )
+    )
+    quantity: int = Field(description="Ordered item quantity as an integer >= 1.")
+    unit_price: float = Field(description="Price per single unit in INR.")
+    total_price: float = Field(description="Total line price for this item in INR.")
 
 
 class ParsedReceipt(BaseModel):
     items: list[ReceiptItem]
-    subtotal: float
-    discount: float
-    cgst: float
-    sgst: float
-    service_charge: float
-    grand_total: float
+    subtotal: float = Field(description="Items subtotal before taxes/discounts, or 0 if not printed.")
+    discount: float = Field(description="Total discount amount in INR, or 0 if none.")
+    cgst: float = Field(description="CGST tax amount in INR, or 0 if none.")
+    sgst: float = Field(description="SGST tax amount in INR, or 0 if none.")
+    service_charge: float = Field(description="Service charge amount in INR, or 0 if none.")
+    grand_total: float = Field(description="Final payable bill total in INR.")
 
 IGNORE_LINE_PATTERNS = [
     r"\bgstin\b",
@@ -578,10 +587,68 @@ def has_vision_api_configured() -> bool:
     return bool(os.environ.get("GEMINI_API_KEY") or os.environ.get("OPENAI_API_KEY"))
 
 
-def parse_receipt_with_gemini_schema(image_bytes: bytes, mime_type: str = "image/jpeg") -> ParsedReceipt:
+def _gemini_candidate_models() -> list[str]:
+    """Return ordered Gemini vision model IDs: primary (Hydrogen) then fallback."""
+    primary = os.environ.get("GEMINI_VISION_MODEL", "gemini-4-hydrogen").strip() or "gemini-4-hydrogen"
+    fallback = os.environ.get("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash").strip()
+    models = [primary]
+    if fallback and fallback not in models:
+        models.append(fallback)
+    return models
+
+
+def _build_gemini_schema_config(types: Any, model_name: str, system_instruction: str) -> Any:
+    """Build GenerateContentConfig tuned for high-resolution receipt OCR & spelling accuracy."""
+    kwargs: dict[str, Any] = {
+        "system_instruction": system_instruction,
+        "response_mime_type": "application/json",
+        "response_schema": ParsedReceipt,
+        "temperature": 0.1,
+        "media_resolution": types.MediaResolution.MEDIA_RESOLUTION_HIGH,
+    }
+    lower_name = model_name.lower()
+    if "gemini-4" in lower_name or "gemini-3" in lower_name:
+        level_name = os.environ.get("GEMINI_THINKING_LEVEL", "HIGH").strip().upper()
+        level = getattr(types.ThinkingLevel, level_name, types.ThinkingLevel.HIGH)
+        kwargs["thinking_config"] = types.ThinkingConfig(thinking_level=level)
+    return types.GenerateContentConfig(**kwargs)
+
+
+def _prepare_receipt_image(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
     """
-    Parse a receipt image using Gemini 4 Hydrogen (google-genai SDK) with strict
-    Pydantic `response_schema=ParsedReceipt`. Raises RuntimeError on failure.
+    Normalize EXIF orientation and gently sharpen/upscale narrow receipt photos
+    when Pillow is available, keeping full fidelity for Gemini Vision.
+    """
+    try:
+        import io
+        from PIL import Image, ImageEnhance, ImageOps  # type: ignore
+
+        img = Image.open(io.BytesIO(image_bytes))
+        img = ImageOps.exif_transpose(img).convert("RGB")
+        if img.width < 1400:
+            scale = min(2.0, 1600.0 / max(1, img.width))
+            img = img.resize(
+                (int(img.width * scale), int(img.height * scale)),
+                Image.Resampling.LANCZOS,
+            )
+        img = ImageEnhance.Contrast(img).enhance(1.12)
+        img = ImageEnhance.Sharpness(img).enhance(1.25)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=94)
+        return buf.getvalue(), "image/jpeg"
+    except Exception:
+        return image_bytes, mime_type or "image/jpeg"
+
+
+def parse_receipt_with_gemini_schema(
+    image_bytes: bytes,
+    mime_type: str = "image/jpeg",
+    ocr_hint: str = "",
+) -> ParsedReceipt:
+    """
+    Parse a receipt image using Gemini 4 Hydrogen (google-genai SDK) with high media
+    resolution, thinking, and strict Pydantic `response_schema=ParsedReceipt`.
+    Falls back to GEMINI_FALLBACK_MODEL on transient errors; raises on total failure.
     """
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if not gemini_key:
@@ -590,45 +657,66 @@ def parse_receipt_with_gemini_schema(image_bytes: bytes, mime_type: str = "image
     from google import genai
     from google.genai import types
 
+    system_instruction = (
+        "You are an expert restaurant and cafe receipt reader specializing in thermal and "
+        "dot-matrix bills (especially Indian and cafe menus). Read every printed character carefully "
+        "without inventing items or altering prices. Keep raw_name verbatim, and make clean_name "
+        "accurately spelled in Title Case by fixing print smudges/dropped vowels/look-alike glyphs "
+        "(0/O, 1/I/l, rn/m, c/e) and expanding POS abbreviations."
+    )
     prompt = (
-        "Read this restaurant/cafe receipt image carefully and extract every ordered line item, "
-        "tax, charge, discount, subtotal, and grand total. "
-        "For each item, set raw_name to the exact printed item text, clean_name to a clean readable "
-        "dish name (expanding obvious POS abbreviations without adding quantity/unit/serial noise), "
-        "quantity as an integer >= 1, unit_price in INR, and total_price in INR. "
-        "Return 0 for any missing discount, cgst, sgst, or service_charge."
+        "Extract every ordered line item, tax, charge, discount, subtotal, and grand total from this receipt.\n"
+        "Rules:\n"
+        "1. raw_name: exact printed item text from the receipt.\n"
+        "2. clean_name: accurately spelled dish/drink name in Title Case; expand POS shorthand "
+        "(e.g. PNR->Paneer, MSLA->Masala, CHKN->Chicken, BRYN->Biryani, BTR->Butter, TND->Tandoori) "
+        "and repair faded/misprinted letters using menu context, without serial numbers, qty, or prices.\n"
+        "3. quantity: integer >= 1; unit_price and total_price in INR.\n"
+        "4. Cross-check that item prices + taxes - discount reconcile with subtotal and grand_total.\n"
+        "5. Return 0 for any missing discount, cgst, sgst, or service_charge."
     )
+    if ocr_hint and ocr_hint.strip():
+        prompt += (
+            "\n\nReference local OCR text lines (may contain spacing or character errors — "
+            "always trust the image over this hint when they disagree):\n"
+            f"{ocr_hint.strip()[:3500]}"
+        )
 
+    prep_bytes, prep_mime = _prepare_receipt_image(image_bytes, mime_type)
     client = genai.Client(api_key=gemini_key)
-    response = client.models.generate_content(
-        model=os.environ.get("GEMINI_VISION_MODEL", "gemini-4-hydrogen"),
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type=mime_type or "image/jpeg"),
-            prompt,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ParsedReceipt,
-            temperature=0.1,
-        ),
-    )
+    image_part = types.Part.from_bytes(data=prep_bytes, mime_type=prep_mime)
+    last_exc: Exception | None = None
 
-    if getattr(response, "parsed", None) is not None:
-        if isinstance(response.parsed, ParsedReceipt):
-            return response.parsed
-        return ParsedReceipt.model_validate(response.parsed)
+    for model_name in _gemini_candidate_models():
+        try:
+            config = _build_gemini_schema_config(types, model_name, system_instruction)
+            response = client.models.generate_content(
+                model=model_name,
+                contents=[image_part, prompt],
+                config=config,
+            )
+            if getattr(response, "parsed", None) is not None:
+                if isinstance(response.parsed, ParsedReceipt):
+                    return response.parsed
+                return ParsedReceipt.model_validate(response.parsed)
 
-    raw_json = getattr(response, "text", None) or ""
-    if not raw_json.strip():
-        raise RuntimeError("Gemini returned an empty response.")
-    return ParsedReceipt.model_validate_json(raw_json)
+            raw_json = getattr(response, "text", None) or ""
+            if not raw_json.strip():
+                raise RuntimeError(f"{model_name} returned an empty response.")
+            return ParsedReceipt.model_validate_json(raw_json)
+        except Exception as exc:
+            last_exc = exc
+            print(f"[GEMINI] {model_name} failed: {exc}", flush=True)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def parse_receipt_with_vision_ai(image_base64: str, mime_type: str = "image/jpeg") -> dict[str, Any] | None:
     """
     Optional Multimodal Vision AI extraction when GEMINI_API_KEY or OPENAI_API_KEY
     is set in the server environment. Returns None if not configured or on error so the
-    caller cleanly falls back to client-side Tesseract.js OCR.
+    caller cleanly falls back to local/client OCR.
     """
     gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
     openai_key = os.environ.get("OPENAI_API_KEY", "").strip()
@@ -637,32 +725,32 @@ def parse_receipt_with_vision_ai(image_base64: str, mime_type: str = "image/jpeg
         "Extract this restaurant/cafe receipt into strict JSON with keys: "
         'merchant_name (string), items (array of {name, qty, price} where price is total line price in INR), '
         "cgst (number), sgst (number), service_charge (number), other_tax (number), discount (number). "
-        "Expand abbreviated dish names into readable names when obvious, keep exact prices, "
-        "and return ONLY valid JSON."
+        "Carefully fix faded/dot-matrix spelling mistakes and expand abbreviated POS dish names into "
+        "accurately spelled Title Case dish names, keep exact prices, and return ONLY valid JSON."
     )
 
     if gemini_key:
-        try:
-            model = os.environ.get("GEMINI_VISION_MODEL", "gemini-4-hydrogen")
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
-            payload = {
-                "contents": [
-                    {
-                        "parts": [
-                            {"text": prompt},
-                            {"inline_data": {"mime_type": mime_type, "data": image_base64}},
-                        ]
-                    }
-                ],
-                "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
-            }
-            resp = requests.post(url, json=payload, timeout=25)
-            resp.raise_for_status()
-            text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            data = json.loads(text)
-            return _normalize_vision_payload(data)
-        except Exception:
-            pass
+        for model in _gemini_candidate_models():
+            try:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}"
+                payload = {
+                    "contents": [
+                        {
+                            "parts": [
+                                {"text": prompt},
+                                {"inline_data": {"mime_type": mime_type, "data": image_base64}},
+                            ]
+                        }
+                    ],
+                    "generationConfig": {"responseMimeType": "application/json", "temperature": 0.1},
+                }
+                resp = requests.post(url, json=payload, timeout=25)
+                resp.raise_for_status()
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                data = json.loads(text)
+                return _normalize_vision_payload(data)
+            except Exception as exc:
+                print(f"[GEMINI_REST] {model} failed: {exc}", flush=True)
 
     if openai_key:
         try:

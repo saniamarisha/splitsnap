@@ -28,7 +28,8 @@
       discount: 0,
       tax_split_mode: "equal",
       photoDataUrl: "",
-      rawOcrText: ""
+      rawOcrText: "",
+      ocrSource: ""
     },
     cameraOpen: false,
     ocrBusy: false,
@@ -544,11 +545,17 @@
       .then(function (res) {
         state.ocrBusy = false;
         state.hostDraft.rawOcrText = res.rawText || "";
+        state.hostDraft.ocrSource = res.source || "";
         applyParsedBill(res.parsed);
         if (!res.parsed.items || res.parsed.items.length === 0) {
           state.ocrError = "We couldn't auto-detect items clearly from that photo. You can add items below or retake.";
           state.hostDraft.items = [{ name: "", price: "" }];
         } else {
+          if (res.source === "tesseract") {
+            state.ocrError = "Offline OCR fallback was used (AI service unavailable) — please double-check item spellings.";
+          } else if (res.source === "server_ocr") {
+            state.ocrError = "Local OCR fallback was used (AI service unavailable) — please verify item names.";
+          }
           showToast("Found " + res.parsed.items.length + " items");
         }
         navigate("split-review");
@@ -556,6 +563,7 @@
       .catch(function (err) {
         state.ocrBusy = false;
         state.hostDraft.rawOcrText = "";
+        state.hostDraft.ocrSource = "";
         state.ocrError = err.message || "Auto-read failed. Please enter items or try another photo.";
         if (!state.hostDraft.items.length) {
           state.hostDraft.items = [{ name: "", price: "" }];
@@ -827,7 +835,7 @@
       [0, 1, 2, 3]
         .map(function (i) {
           var v = codeDigits[i].trim();
-          return '<input class="pin-box" type="text" inputmode="numeric" maxlength="1" pattern="[0-9]*" data-pin="' + i + '" value="' + escapeHtml(v) + '" aria-label="Room code digit ' + (i + 1) + '" />';
+          return '<input class="pin-box" type="text" size="1" inputmode="numeric" maxlength="1" pattern="[0-9]*" data-pin="' + i + '" value="' + escapeHtml(v) + '" aria-label="Room code digit ' + (i + 1) + '" />';
         })
         .join("") +
       "    </div>" +

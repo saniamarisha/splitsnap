@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/css/app.css" />
+  <link rel="stylesheet" href="/static/css/app.css?v=20261209d" />
   <script>
     window.__INITIAL_ROOM_CODE__ = {{ initial_room_code | tojson }};
     window.__IS_VERCEL__ = {{ is_vercel | default(false) | tojson }};
@@ -51,8 +51,8 @@
 
   <!-- Tesseract.js for zero-config in-browser receipt OCR -->
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js" defer></script>
-  <script src="/static/js/qr.js"></script>
-  <script src="/static/js/ocr.js"></script>
-  <script src="/static/js/app.js"></script>
+  <script src="/static/js/qr.js?v=20261209d"></script>
+  <script src="/static/js/ocr.js?v=20261209d"></script>
+  <script src="/static/js/app.js?v=20261209d"></script>
 </body>
 </html>

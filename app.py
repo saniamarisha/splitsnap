@@ -31,6 +31,7 @@ app = Flask(
     static_folder=os.path.join(BASE_DIR, "static"),
     template_folder=os.path.join(BASE_DIR, "templates"),
 )
+app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
 CORS(app)
 store = create_room_store()
 
@@ -148,10 +149,26 @@ def parse_receipt_endpoint() -> tuple[Response, int] | Response:
     if not image_bytes:
         return jsonify({"error": "No receipt image provided."}), 400
 
+    ocr_hint = ""
+    if os.environ.get("GEMINI_API_KEY", "").strip() and has_local_ocr():
+        try:
+            local_res = run_local_ocr(base64.b64encode(image_bytes).decode(), mime_type=mime_type)
+            if local_res:
+                _, ocr_hint = local_res
+        except Exception:
+            ocr_hint = ""
+
     try:
-        parsed_receipt = parse_receipt_with_gemini_schema(image_bytes, mime_type=mime_type)
+        if ocr_hint:
+            parsed_receipt = parse_receipt_with_gemini_schema(
+                image_bytes, mime_type=mime_type, ocr_hint=ocr_hint
+            )
+        else:
+            parsed_receipt = parse_receipt_with_gemini_schema(image_bytes, mime_type=mime_type)
+        print(f"[PARSE_RECEIPT] gemini items={len(parsed_receipt.items)} total={parsed_receipt.grand_total}", flush=True)
         return jsonify(parsed_receipt.model_dump()), 200
     except Exception as exc:
+        print(f"[PARSE_RECEIPT] failed: {exc}", flush=True)
         return jsonify({"error": f"Gemini receipt parsing failed: {exc}"}), 503
 
 
@@ -169,7 +186,7 @@ def ocr_parse_image() -> tuple[Response, int] | Response:
     else:
         b64_payload = image_data
 
-    if has_vision_api_configured():
+    if not data.get("skip_vision") and has_vision_api_configured():
         result = parse_receipt_with_vision_ai(b64_payload, mime_type=mime_type)
         if result and result.get("items"):
             return jsonify({"mode": "vision_ai", "parsed": result})
