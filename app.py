@@ -10,7 +10,7 @@ import threading
 from typing import Any
 
 from dotenv import load_dotenv
-from flask import Flask, Response, jsonify, render_template, request, stream_with_context
+from flask import Flask, Response, jsonify, render_template, request, send_from_directory, stream_with_context
 from flask_cors import CORS
 
 load_dotenv()
@@ -71,6 +71,12 @@ SAMPLE_BILLS = [
         "discount": 100.0,
     },
 ]
+
+
+@app.route("/favicon.ico")
+def favicon() -> Response:
+    assert app.static_folder is not None
+    return send_from_directory(app.static_folder, "favicon.ico", mimetype="image/x-icon")
 
 
 @app.route("/")
