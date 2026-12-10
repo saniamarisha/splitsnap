@@ -39,10 +39,16 @@
     joinName: localStorage.getItem("splitsnap_name") || "",
     joinPreview: null,
     room: null,
+    confirmedRoom: null,
+    pendingClaims: [],
+    claimQueueRunning: false,
+    lastRenderedRoomKey: "",
+    liveSyncCode: "",
     memberId: "",
     openSplitItemId: null,
     eventSource: null,
-    pollTimer: null
+    pollTimer: null,
+    visibilityHandler: null
   };
 
   var toastTimer = null;
@@ -117,7 +123,363 @@
     document.body.removeChild(ta);
   }
 
+  function toPaise(val) {
+    var n = Number(val || 0);
+    if (!isFinite(n)) n = 0;
+    return Math.round(n * 100);
+  }
+
+  function paiseToFloat(paise) {
+    return Math.round(paise) / 100;
+  }
+
+  function allocateByWeights(totalPaise, weights) {
+    var result = {};
+    if (!weights || !weights.length) return result;
+    var totalWeight = 0;
+    for (var i = 0; i < weights.length; i++) {
+      totalWeight += weights[i][1];
+      result[weights[i][0]] = 0;
+    }
+    if (totalWeight <= 0) return result;
+
+    var sign = totalPaise < 0 ? -1 : 1;
+    var absTotal = Math.abs(totalPaise);
+    var exactShares = [];
+    var allocated = 0;
+
+    for (var j = 0; j < weights.length; j++) {
+      var key = weights[j][0];
+      var weight = weights[j][1];
+      if (weight <= 0) {
+        exactShares.push({ key: key, floorVal: 0, remNum: 0, idx: j });
+        continue;
+      }
+      var num = absTotal * weight;
+      var floorVal = Math.floor(num / totalWeight);
+      var remNum = num % totalWeight;
+      exactShares.push({ key: key, floorVal: floorVal, remNum: remNum, idx: j });
+      result[key] = floorVal;
+      allocated += floorVal;
+    }
+
+    var leftover = absTotal - allocated;
+    var ranked = exactShares.slice().sort(function (a, b) {
+      if (b.remNum !== a.remNum) return b.remNum - a.remNum;
+      return a.idx - b.idx;
+    });
+    for (var k = 0; k < leftover && k < ranked.length; k++) {
+      result[ranked[k].key] += 1;
+    }
+
+    if (sign < 0) {
+      for (var m = 0; m < weights.length; m++) {
+        var wk = weights[m][0];
+        if (result[wk]) result[wk] = -result[wk];
+      }
+    }
+    return result;
+  }
+
+  function buildUpiAmountLink(existingLink, room, amountPaise) {
+    if (amountPaise <= 0) return "";
+    var amt = (amountPaise / 100).toFixed(2);
+    if (existingLink) {
+      return existingLink.replace(/([?&]am=)[^&]*/, "$1" + amt);
+    }
+    var cleanUpi = String(room.host_upi || "").trim();
+    if (!cleanUpi) return "";
+    var rawName = String(room.host_name || "Host").replace(/[^a-zA-Z0-9 ]/g, "").trim();
+    var name = (rawName || "Host").slice(0, 35);
+    var rawMerchant = String(room.merchant_name || "").replace(/[^a-zA-Z0-9 ]/g, "").trim();
+    var noteBase = rawMerchant ? ("SplitSnap " + rawMerchant).trim() : "SplitSnap";
+    var note = (noteBase + " Room " + (room.code || "")).slice(0, 45);
+    return (
+      "upi://pay?pa=" + encodeURIComponent(cleanUpi).replace(/%40/g, "@") +
+      "&pn=" + encodeURIComponent(name) +
+      "&am=" + amt +
+      "&cu=INR" +
+      "&tn=" + encodeURIComponent(note)
+    );
+  }
+
+  function applyClaimMutation(room, payload) {
+    var members = room.members || [];
+    var items = room.items || [];
+    if (!members.some(function (m) { return m.id === payload.member_id; })) return;
+    var target = null;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].id === payload.item_id) {
+        target = items[i];
+        break;
+      }
+    }
+    if (!target) return;
+
+    if (!target.claims) target.claims = {};
+    var current = parseInt(target.claims[payload.member_id] || 0, 10) || 0;
+    var action = payload.action || "toggle";
+
+    if (action === "set_split") {
+      var sa = payload.split_among;
+      if (sa !== null && sa !== undefined && sa >= 2) {
+        target.split_among = parseInt(sa, 10);
+        if (current === 0) target.claims[payload.member_id] = 1;
+      } else {
+        target.split_among = null;
+      }
+    } else if (action === "set_units" && payload.units !== null && payload.units !== undefined) {
+      var u = parseInt(payload.units, 10);
+      if (u <= 0) {
+        delete target.claims[payload.member_id];
+      } else {
+        target.claims[payload.member_id] = Math.min(u, 20);
+      }
+    } else {
+      if (current > 0) {
+        delete target.claims[payload.member_id];
+      } else {
+        target.claims[payload.member_id] = 1;
+      }
+    }
+  }
+
+  function recomputeRoomSummary(room) {
+    var items = room.items || [];
+    var members = room.members || [];
+    var memberIds = members.map(function (m) { return m.id; });
+    var memberMap = {};
+    var memberItemsPaise = {};
+    var memberItemDetails = {};
+    for (var mi = 0; mi < members.length; mi++) {
+      var m = members[mi];
+      memberMap[m.id] = m;
+      memberItemsPaise[m.id] = 0;
+      memberItemDetails[m.id] = [];
+    }
+
+    var netExtrasP = toPaise(room.summary && room.summary.net_extras);
+    var itemsTotalPaise = 0;
+    var unclaimedItemsPaise = 0;
+
+    for (var ii = 0; ii < items.length; ii++) {
+      var item = items[ii];
+      var itemP = toPaise(item.price);
+      itemsTotalPaise += itemP;
+
+      var rawClaims = item.claims || {};
+      var validClaims = [];
+      var cleanClaims = {};
+      for (var ci = 0; ci < memberIds.length; ci++) {
+        var mid = memberIds[ci];
+        var unitsInt = parseInt(rawClaims[mid] || 0, 10) || 0;
+        if (unitsInt > 0) {
+          validClaims.push([mid, unitsInt]);
+          cleanClaims[mid] = unitsInt;
+        }
+      }
+
+      var splitAmongInt = item.split_among !== null && item.split_among !== undefined
+        ? parseInt(item.split_among, 10)
+        : null;
+      if (!splitAmongInt || splitAmongInt < 2) splitAmongInt = null;
+
+      var itemQty = Math.max(1, parseInt(item.qty || 1, 10) || 1);
+      var claimedUnits = 0;
+      for (var vi = 0; vi < validClaims.length; vi++) {
+        claimedUnits += validClaims[vi][1];
+      }
+
+      var totalSlots = claimedUnits;
+      var alloc = {};
+      var itemUnclaimedP = 0;
+
+      if (splitAmongInt !== null) {
+        totalSlots = Math.max(splitAmongInt, claimedUnits);
+        var w1 = validClaims.slice();
+        var u1 = totalSlots - claimedUnits;
+        if (u1 > 0) w1.push(["__unclaimed__", u1]);
+        alloc = allocateByWeights(itemP, w1);
+        itemUnclaimedP = alloc.__unclaimed__ || 0;
+      } else if (itemQty > 1) {
+        totalSlots = Math.max(itemQty, claimedUnits);
+        var w2 = validClaims.slice();
+        var u2 = totalSlots - claimedUnits;
+        if (u2 > 0) w2.push(["__unclaimed__", u2]);
+        alloc = allocateByWeights(itemP, w2);
+        itemUnclaimedP = alloc.__unclaimed__ || 0;
+      } else {
+        totalSlots = claimedUnits;
+        if (claimedUnits === 0) {
+          alloc = {};
+          itemUnclaimedP = itemP;
+        } else {
+          alloc = allocateByWeights(itemP, validClaims);
+          itemUnclaimedP = 0;
+        }
+      }
+
+      unclaimedItemsPaise += itemUnclaimedP;
+
+      var claimersSummary = [];
+      for (var cli = 0; cli < validClaims.length; cli++) {
+        var cmid = validClaims[cli][0];
+        var cunits = validClaims[cli][1];
+        var shareP = alloc[cmid] || 0;
+        memberItemsPaise[cmid] += shareP;
+        memberItemDetails[cmid].push({
+          item_id: item.id,
+          name: item.name,
+          item_price: paiseToFloat(itemP),
+          your_share: paiseToFloat(shareP),
+          units: cunits,
+          total_slots: totalSlots
+        });
+        claimersSummary.push({
+          member_id: cmid,
+          name: memberMap[cmid].name,
+          units: cunits,
+          share: paiseToFloat(shareP)
+        });
+      }
+
+      item.split_among = splitAmongInt;
+      item.total_slots = totalSlots;
+      item.claimed_slots = claimedUnits;
+      item.unclaimed_slots = (splitAmongInt || itemQty > 1)
+        ? Math.max(0, totalSlots - claimedUnits)
+        : (claimedUnits > 0 ? 0 : 1);
+      item.unclaimed_amount = paiseToFloat(itemUnclaimedP);
+      item.is_fully_claimed = itemUnclaimedP === 0 && claimedUnits > 0;
+      item.claims = cleanClaims;
+      item.claimers = claimersSummary;
+    }
+
+    var memberExtrasPaise = {};
+    var unclaimedExtrasPaise = 0;
+    for (var ei = 0; ei < memberIds.length; ei++) {
+      memberExtrasPaise[memberIds[ei]] = 0;
+    }
+
+    if (!memberIds.length) {
+      unclaimedExtrasPaise = netExtrasP;
+    } else if (room.tax_split_mode !== "proportional") {
+      memberExtrasPaise = allocateByWeights(netExtrasP, memberIds.map(function (id) { return [id, 1]; }));
+      unclaimedExtrasPaise = 0;
+    } else if (itemsTotalPaise > 0) {
+      var taxWeights = memberIds.map(function (id) { return [id, memberItemsPaise[id]]; });
+      if (unclaimedItemsPaise > 0) taxWeights.push(["__unclaimed__", unclaimedItemsPaise]);
+      var taxAlloc = allocateByWeights(netExtrasP, taxWeights);
+      for (var ti = 0; ti < memberIds.length; ti++) {
+        memberExtrasPaise[memberIds[ti]] = taxAlloc[memberIds[ti]] || 0;
+      }
+      unclaimedExtrasPaise = taxAlloc.__unclaimed__ || 0;
+    } else {
+      memberExtrasPaise = allocateByWeights(netExtrasP, memberIds.map(function (id) { return [id, 1]; }));
+      unclaimedExtrasPaise = 0;
+    }
+
+    var totalClaimedPaise = 0;
+    var totalPaidPaise = 0;
+    var paidCount = 0;
+
+    for (var mIdx = 0; mIdx < members.length; mIdx++) {
+      var mem = members[mIdx];
+      var subP = memberItemsPaise[mem.id] || 0;
+      var extP = memberExtrasPaise[mem.id] || 0;
+      var payableP = Math.max(0, subP + extP);
+      totalClaimedPaise += payableP;
+
+      if (mem.payment_status === "paid_upi" || mem.payment_status === "paid_cash") {
+        totalPaidPaise += payableP;
+        paidCount += 1;
+      }
+
+      mem.items_subtotal = paiseToFloat(subP);
+      mem.tax_share = paiseToFloat(extP);
+      mem.total_payable = paiseToFloat(payableP);
+      mem.items_count = memberItemDetails[mem.id].length;
+      mem.claimed_items = memberItemDetails[mem.id];
+      if (!mem.is_host) {
+        mem.upi_link = buildUpiAmountLink(mem.upi_link, room, payableP);
+      }
+    }
+
+    var unclaimedItemCount = 0;
+    for (var ui = 0; ui < items.length; ui++) {
+      if (!items[ui].is_fully_claimed) unclaimedItemCount += 1;
+    }
+
+    room.summary = room.summary || {};
+    room.summary.headcount = members.length;
+    room.summary.paid_count = paidCount;
+    room.summary.total_claimed = paiseToFloat(totalClaimedPaise);
+    room.summary.total_paid = paiseToFloat(totalPaidPaise);
+    room.summary.unclaimed_items_amount = paiseToFloat(unclaimedItemsPaise);
+    room.summary.unclaimed_total = paiseToFloat(Math.max(0, unclaimedItemsPaise + unclaimedExtrasPaise));
+    room.summary.unclaimed_item_count = unclaimedItemCount;
+    return room;
+  }
+
+  function rebuildOptimisticRoom() {
+    if (!state.confirmedRoom) return;
+    if (!state.pendingClaims.length) {
+      state.room = state.confirmedRoom;
+      return;
+    }
+    var clone = JSON.parse(JSON.stringify(state.confirmedRoom));
+    for (var i = 0; i < state.pendingClaims.length; i++) {
+      var op = state.pendingClaims[i];
+      if (op.code === clone.code) {
+        applyClaimMutation(clone, op.payload);
+      }
+    }
+    recomputeRoomSummary(clone);
+    state.room = clone;
+  }
+
+  function setInitialRoom(room) {
+    state.confirmedRoom = room;
+    state.pendingClaims = [];
+    state.claimQueueRunning = false;
+    state.lastRenderedRoomKey = "";
+    state.room = room;
+  }
+
+  function acceptServerRoom(serverRoom, isBackgroundSync) {
+    if (!serverRoom || !state.room || serverRoom.code !== state.room.code) return;
+    var incomingV = Number(serverRoom.version || 0);
+    var confirmedV = state.confirmedRoom ? Number(state.confirmedRoom.version || 0) : -1;
+    if (isBackgroundSync) {
+      if (incomingV <= confirmedV) return;
+    } else {
+      if (incomingV < confirmedV) return;
+    }
+    state.confirmedRoom = serverRoom;
+    rebuildOptimisticRoom();
+    if (state.screen === "room") renderRoom();
+  }
+
+  function roomRenderKey(room) {
+    if (!room) return "";
+    return JSON.stringify({
+      c: room.code,
+      mn: room.merchant_name,
+      tm: room.tax_split_mode,
+      os: state.openSplitItemId,
+      me: state.memberId,
+      s: room.summary,
+      m: (room.members || []).map(function (m) {
+        return [m.id, m.name, m.payment_status, m.items_subtotal, m.tax_share, m.total_payable];
+      }),
+      i: (room.items || []).map(function (it) {
+        return [it.id, it.name, it.qty, it.price, it.split_among, it.claims, it.unclaimed_slots, it.is_fully_claimed];
+      })
+    });
+  }
+
   function stopLiveSync() {
+    state.liveSyncCode = "";
     if (state.eventSource) {
       state.eventSource.close();
       state.eventSource = null;
@@ -126,10 +488,28 @@
       clearInterval(state.pollTimer);
       state.pollTimer = null;
     }
+    if (state.visibilityHandler) {
+      document.removeEventListener("visibilitychange", state.visibilityHandler);
+      state.visibilityHandler = null;
+    }
+  }
+
+  function pollRoomOnce(code) {
+    if (state.screen !== "room" || !state.confirmedRoom || state.confirmedRoom.code !== code || document.hidden) return;
+    var v = state.confirmedRoom.version || 0;
+    fetch("/api/rooms/" + encodeURIComponent(code) + "?v=" + encodeURIComponent(v))
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (data) {
+        if (data && data.room) {
+          acceptServerRoom(data.room, true);
+        }
+      })
+      .catch(function () {});
   }
 
   function startLiveSync(code) {
     stopLiveSync();
+    state.liveSyncCode = code;
     var isVercel = Boolean(window.__IS_VERCEL__);
 
     if (!isVercel && typeof EventSource !== "undefined") {
@@ -139,10 +519,7 @@
           try {
             var updated = JSON.parse(ev.data);
             if (updated && updated.code === code) {
-              if (!state.room || updated.version !== state.room.version) {
-                state.room = updated;
-                if (state.screen === "room") render();
-              }
+              acceptServerRoom(updated, true);
             }
           } catch (_) {}
         };
@@ -155,18 +532,13 @@
 
     var pollIntervalMs = isVercel ? 1500 : 3000;
     state.pollTimer = setInterval(function () {
-      if (state.screen !== "room" || !state.room || document.hidden) return;
-      var v = state.room.version || 0;
-      fetch("/api/rooms/" + encodeURIComponent(code) + "?v=" + encodeURIComponent(v))
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (data) {
-          if (data && data.room && data.room.version !== state.room.version) {
-            state.room = data.room;
-            render();
-          }
-        })
-        .catch(function () {});
+      pollRoomOnce(code);
     }, pollIntervalMs);
+
+    state.visibilityHandler = function () {
+      if (!document.hidden) pollRoomOnce(code);
+    };
+    document.addEventListener("visibilitychange", state.visibilityHandler);
   }
 
   function navigate(screen, pushUrl) {
@@ -176,6 +548,10 @@
     }
     if (screen !== "room") {
       stopLiveSync();
+      state.pendingClaims = [];
+      state.claimQueueRunning = false;
+      state.confirmedRoom = null;
+      state.lastRenderedRoomKey = "";
     }
     state.screen = screen;
     if (pushUrl) {
@@ -204,6 +580,8 @@
   brandBtn.addEventListener("click", function () {
     closeSheet();
     state.room = null;
+    state.confirmedRoom = null;
+    state.pendingClaims = [];
     navigate("home", "/");
   });
 
@@ -212,9 +590,12 @@
   // =========================================================================
 
   function render() {
-    topbarRight.innerHTML = "";
-    stickyBar.classList.add("hidden");
-    stickyBar.innerHTML = "";
+    if (state.screen !== "room") {
+      state.lastRenderedRoomKey = "";
+      topbarRight.innerHTML = "";
+      stickyBar.classList.add("hidden");
+      stickyBar.innerHTML = "";
+    }
 
     switch (state.screen) {
       case "home":
@@ -792,7 +1173,7 @@
           if (!res.ok) {
             throw new Error(res.data.error || "Could not create room.");
           }
-          state.room = res.data.room;
+          setInitialRoom(res.data.room);
           state.memberId = res.data.host_member_id;
           saveStoredMemberId(state.room.code, state.memberId);
           state.ocrError = "";
@@ -947,7 +1328,7 @@
         .then(function (res) {
           if (!res.ok) throw new Error(res.data.error || "Could not join room.");
           localStorage.setItem("splitsnap_name", name);
-          state.room = res.data.room;
+          setInitialRoom(res.data.room);
           state.memberId = res.data.member.id;
           saveStoredMemberId(code, state.memberId);
           navigate("room", "/room/" + code);
@@ -969,7 +1350,15 @@
   function renderRoom() {
     var room = state.room;
     if (!room) {
+      topbarRight.innerHTML = "";
+      stickyBar.classList.add("hidden");
+      stickyBar.innerHTML = "";
       navigate("home", "/");
+      return;
+    }
+
+    var nextKey = roomRenderKey(room);
+    if (nextKey && nextKey === state.lastRenderedRoomKey && viewRoot.querySelector(".items-list")) {
       return;
     }
 
@@ -1222,8 +1611,7 @@
           .then(function (r) { return r.json(); })
           .then(function (data) {
             if (data.room) {
-              state.room = data.room;
-              renderRoom();
+              acceptServerRoom(data.room, false);
             }
           });
       });
@@ -1313,8 +1701,7 @@
           .then(function (r) { return r.json(); })
           .then(function (data) {
             if (data.room) {
-              state.room = data.room;
-              renderRoom();
+              acceptServerRoom(data.room, false);
             }
           });
       });
@@ -1345,25 +1732,60 @@
           openPaySheet(me);
         });
       }
+    } else {
+      stickyBar.classList.add("hidden");
+      stickyBar.innerHTML = "";
     }
+
+    state.lastRenderedRoomKey = nextKey;
+  }
+
+  function flushClaimQueue() {
+    if (state.claimQueueRunning) return;
+    if (!state.pendingClaims.length) return;
+    state.claimQueueRunning = true;
+
+    var op = state.pendingClaims[0];
+    fetch("/api/rooms/" + encodeURIComponent(op.code) + "/claim", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(op.payload)
+    })
+      .then(function (r) {
+        return r.json().then(function (d) { return { ok: r.ok, data: d }; });
+      })
+      .then(function (res) {
+        if (state.pendingClaims[0] === op) {
+          state.pendingClaims.shift();
+        }
+        state.claimQueueRunning = false;
+        if (!res.ok || !res.data || !res.data.room) {
+          throw new Error((res.data && res.data.error) || "Could not update item.");
+        }
+        acceptServerRoom(res.data.room, false);
+        flushClaimQueue();
+      })
+      .catch(function (err) {
+        if (state.pendingClaims[0] === op) {
+          state.pendingClaims.shift();
+        }
+        state.claimQueueRunning = false;
+        state.lastRenderedRoomKey = "";
+        rebuildOptimisticRoom();
+        if (state.screen === "room") renderRoom();
+        showToast((err && err.message) || "Connection error");
+        flushClaimQueue();
+      });
   }
 
   function sendClaim(code, payload) {
-    fetch("/api/rooms/" + code + "/claim", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
-    })
-      .then(function (r) { return r.json(); })
-      .then(function (data) {
-        if (data.room) {
-          state.room = data.room;
-          renderRoom();
-        }
-      })
-      .catch(function () {
-        showToast("Connection error");
-      });
+    if (!state.confirmedRoom && state.room) {
+      state.confirmedRoom = state.room;
+    }
+    state.pendingClaims.push({ code: code, payload: payload });
+    rebuildOptimisticRoom();
+    if (state.screen === "room") renderRoom();
+    flushClaimQueue();
   }
 
   // =========================================================================
@@ -1510,9 +1932,8 @@
         .then(function (r) { return r.json(); })
         .then(function (data) {
           if (data.room) {
-            state.room = data.room;
+            acceptServerRoom(data.room, false);
             openPaySheet(me);
-            renderRoom();
           }
         });
     }
@@ -1562,9 +1983,8 @@
         .then(function (r) { return r.json(); })
         .then(function (data) {
           if (data.room) {
-            state.room = data.room;
+            acceptServerRoom(data.room, false);
             closeSheet();
-            renderRoom();
             showToast("Added " + name);
           }
         });
@@ -1591,7 +2011,7 @@
           var savedId = getStoredMemberId(initialCode);
           var existingMember = savedId && data.room.members.find(function (m) { return m.id === savedId; });
           if (existingMember) {
-            state.room = data.room;
+            setInitialRoom(data.room);
             state.memberId = existingMember.id;
             navigate("room");
             startLiveSync(initialCode);

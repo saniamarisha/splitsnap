@@ -322,7 +322,7 @@ class SqliteRoomStore(BaseRoomStore):
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        conn = sqlite3.connect(self.db_path, timeout=5.0, check_same_thread=False)
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -384,11 +384,19 @@ class UpstashRoomStore(BaseRoomStore):
             "Authorization": f"Bearer {rest_token}",
             "Content-Type": "application/json",
         }
+        self._local = threading.local()
+
+    def _get_session(self) -> requests.Session:
+        sess = getattr(self._local, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            sess.headers.update(self.headers)
+            self._local.session = sess
+        return sess
 
     def _cmd(self, *parts: Any) -> Any:
-        resp = requests.post(
+        resp = self._get_session().post(
             self.rest_url,
-            headers=self.headers,
             json=list(parts),
             timeout=6,
         )

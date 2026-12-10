@@ -454,6 +454,8 @@ body {
   font-size: 15px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
   text-decoration: none;
   transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.1s ease;
 }
@@ -676,6 +678,8 @@ body {
   font-size: 15px;
   font-weight: 700;
   cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -902,6 +906,8 @@ body {
   align-items: flex-start;
   gap: 12px;
   cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
 }
 
 .check-box {
@@ -997,6 +1003,8 @@ body {
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
   flex-shrink: 0;
 }
 
@@ -1032,6 +1040,8 @@ body {
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
 }
 
 .split-chip.active {
